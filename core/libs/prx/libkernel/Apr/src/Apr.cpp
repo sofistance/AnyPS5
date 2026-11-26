@@ -782,13 +782,14 @@ struct Deferred {
 
 std::optional<Deferred> _execute(const Apr::CommandBufferObject& buffer, int& status, std::uint32_t start = 0, ReadCursor read = {}, bool defer = false) {
     std::uint32_t cursor = start;
+    try {
     while (cursor < buffer.offset) {
         if (buffer.offset - cursor < Apr::NopHeaderBytes) throw std::runtime_error("APR: truncated command buffer");
         std::uint32_t first;
         std::memcpy(&first, buffer.base + cursor, sizeof(first));
         if (Apr::IsNopHeader(first)) {
             const std::uint32_t bytes = Apr::NopDwords(first) * Apr::NopHeaderBytes;
-            if (bytes > buffer.offset - cursor) throw std::runtime_error("APR: malformed command");
+            if (bytes > buffer.offset - cursor) throw std::runtime_error("APR: malformed command (nop bytes=" + std::to_string(bytes) + " cursor=" + std::to_string(cursor) + " remaining=" + std::to_string(buffer.offset - cursor) + ")");
             cursor += bytes;
             continue;
         }
@@ -823,7 +824,7 @@ std::optional<Deferred> _execute(const Apr::CommandBufferObject& buffer, int& st
             cursor += sizeof(command);
             continue;
         }
-        if (header.bytes < sizeof(header) || header.bytes > buffer.offset - cursor) throw std::runtime_error("APR: malformed command");
+        if (header.bytes < sizeof(header) || header.bytes > buffer.offset - cursor) throw std::runtime_error("APR: malformed command (opcode=" + std::to_string(static_cast<std::uint32_t>(header.opcode)) + " bytes=" + std::to_string(header.bytes) + " cursor=" + std::to_string(cursor) + " remaining=" + std::to_string(buffer.offset - cursor) + " first=0x" + [&]{ char b[9]; std::snprintf(b, sizeof(b), "%08x", first); return std::string(b); }() + ")");
         switch (header.opcode) {
         case Apr::Opcode::PushMarker:
         case Apr::Opcode::PopMarker:
@@ -916,6 +917,17 @@ std::optional<Deferred> _execute(const Apr::CommandBufferObject& buffer, int& st
         cursor += header.bytes;
     }
     return std::nullopt;
+    } catch (const std::runtime_error& error) {
+        // Diagnostic: on any APR parse failure, dump the whole command buffer and its header so the
+        // exact command stream can be compared against Apr::Opcode / AprCommandBuffer.hpp sizes.
+        std::string hex;
+        const std::uint32_t dumpBytes = buffer.offset < 256u ? buffer.offset : 256u;
+        for (std::uint32_t i = 0; i < dumpBytes; ++i) { char b[4]; std::snprintf(b, sizeof(b), "%02x ", buffer.base[i]); hex += b; }
+        std::fprintf(stderr, "[apr-dump] %s\n[apr-dump] type=%u recording=%u offset=%u numCommands=%u size=%u failCursor=%u bytes[0..%u): %s\n",
+                     error.what(), static_cast<unsigned>(buffer.type), static_cast<unsigned>(buffer.recording),
+                     buffer.offset, buffer.numCommands, buffer.size, cursor, dumpBytes, hex.c_str());
+        throw;
+    }
 }
 
 }
