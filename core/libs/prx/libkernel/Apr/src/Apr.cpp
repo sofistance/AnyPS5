@@ -811,6 +811,33 @@ std::optional<Deferred> _execute(const Apr::CommandBufferObject& buffer, int& st
             cursor += bytes;
             continue;
         }
+        if ((first & 0xfffu) == 0x205u) {
+            // Compact ReadFileScatter continuation record (12 bytes), reverse-engineered from
+            // GTA VI (PPSA38500). It reuses the running file id and file offset from the preceding
+            // read and supplies a new destination inline. Layout observed over multiple runs
+            // (dest low varies; first/size constant):
+            //   first = 0x205 | (flags & 0xf) << 12 | ((destination >> 32) & 0xff) << 16
+            //   word1 = destination low 32          word2 = size - 1
+            // Best-effort decode (Option B): the read is routed through _readFile, whose
+            // GuestArena::HostWrite rejects an unwritable destination with EFAULT rather than
+            // corrupting memory; an out-of-range decode falls back to skipping the record.
+            constexpr std::uint32_t scatterBytes = 12u;
+            if (scatterBytes > buffer.offset - cursor) throw std::runtime_error("APR: truncated compact scatter command");
+            std::array<std::uint32_t, 3> words{};
+            std::memcpy(words.data(), buffer.base + cursor, scatterBytes);
+            const auto destination = (static_cast<std::uint64_t>((words[0] >> 16) & 0xffu) << 32u) | words[1];
+            const auto size = static_cast<std::uint64_t>(words[2]) + 1u;
+            constexpr std::uint64_t userLimit = 0xf00000000000ull;
+            if (!read.valid || destination == 0u || destination > userLimit || size > userLimit - destination) {
+                std::fprintf(stderr, "[apr] compact scatter decode rejected (first=0x%08x dest=0x%llx size=0x%llx valid=%d); skipping %u bytes\n",
+                             first, static_cast<unsigned long long>(destination), static_cast<unsigned long long>(size), read.valid ? 1 : 0, scatterBytes);
+                cursor += scatterBytes;
+                continue;
+            }
+            _readResolved(Apr::Opcode::ReadFileScatter, Apr::ReadFileCommand{{}, 0, 0, destination, size, 0}, read, status);
+            cursor += scatterBytes;
+            continue;
+        }
         if (cursor + sizeof(Apr::CommandHeader) > buffer.offset) throw std::runtime_error("APR: truncated command buffer");
         Apr::CommandHeader header;
         std::memcpy(&header, buffer.base + cursor, sizeof(header));
